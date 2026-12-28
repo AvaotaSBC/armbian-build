@@ -12,13 +12,22 @@ defaults:
 
 jobs:
   build:
-    name: Build ${{ matrix.board }} (Trixie GNOME)
+    name: Build ${{ matrix.board }} (Trixie ${{ matrix.flavor }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        board: [avaota-a1, avaota-a1-kvm]
+        include:
+          - board: avaota-a1
+            flavor: gnome
+          - board: avaota-a1
+            flavor: cli
+          - board: avaota-a1-kvm
+            flavor: cli
+    env:
+      BOARD: ${{ matrix.board }}
+      IMAGE_FLAVOR: ${{ matrix.flavor }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,13 +49,21 @@ jobs:
           grep -qx enabled /proc/sys/fs/binfmt_misc/qemu-x86_64
 
       - name: Build the vendor image
-        env:
-          BOARD: ${{ matrix.board }}
         run: |
-          ./compile.sh build BOARD="$BOARD" BRANCH=vendor BUILD_DESKTOP=yes \
-            DESKTOP_APPGROUPS_SELECTED= DESKTOP_ENVIRONMENT=gnome \
-            DESKTOP_ENVIRONMENT_CONFIG_NAME=config_base KERNEL_CONFIGURE=no \
-            KERNEL_GIT=shallow RELEASE=trixie PREFER_DOCKER=no \
+          set -euo pipefail
+          case "$IMAGE_FLAVOR" in
+            gnome)
+              options=(BUILD_DESKTOP=yes DESKTOP_APPGROUPS_SELECTED=
+                       DESKTOP_ENVIRONMENT=gnome DESKTOP_ENVIRONMENT_CONFIG_NAME=config_base)
+              ;;
+            cli)
+              # Armbian selects cli_standard when both flags are no.
+              options=(BUILD_DESKTOP=no BUILD_MINIMAL=no)
+              ;;
+            *) echo "::error::Unknown image flavor $IMAGE_FLAVOR"; exit 1 ;;
+          esac
+          ./compile.sh build BOARD="$BOARD" BRANCH=vendor "${options[@]}" \
+            KERNEL_CONFIGURE=no KERNEL_GIT=shallow RELEASE=trixie PREFER_DOCKER=no \
             COMPRESS_OUTPUTIMAGE=xz IMAGE_XZ_COMPRESSION_RATIO=9
 
       - name: Check the compressed image
@@ -58,6 +75,15 @@ jobs:
             echo "::error::Expected one .img.xz, found ${#images[@]}"
             exit 1
           fi
+          case "${images[0]}" in
+            *_gnome_desktop.img.xz) flavor=gnome ;;
+            *_desktop.img.xz|*_minimal.img.xz) flavor=unsupported ;;
+            *) flavor=cli ;;
+          esac
+          if [[ $flavor != "$IMAGE_FLAVOR" || ${images[0]} != *_"${BOARD^}"_trixie_vendor_*.img.xz ]]; then
+            echo "::error::Unexpected image for $BOARD ($IMAGE_FLAVOR): ${images[0]}"
+            exit 1
+          fi
           if (( $(stat -c %s "${images[0]}") >= 2147483648 )); then
             echo "::error::The image exceeds the GitHub Release asset limit of less than 2 GiB"
             exit 1
@@ -66,14 +92,14 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: image-${{ matrix.board }}
+          name: image-${{ matrix.board }}-${{ matrix.flavor }}
           path: output/images/*.img.xz
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
 
   release:
-    name: Publish both images
+    name: Publish all three images
     needs: build
     runs-on: ubuntu-24.04-arm
     permissions:
@@ -94,14 +120,14 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           images=(*.img.xz)
-          if (( ${#images[@]} != 2 )); then
-            echo "::error::Expected both Avaota A1 images, found ${#images[@]}"
+          if (( ${#images[@]} != 3 )); then
+            echo "::error::Expected three Avaota A1 images, found ${#images[@]}"
             exit 1
           fi
           sha256sum "${images[@]}" > SHA256SUMS
           version="$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
           gh release create "avaota-a1-trixie-$version" \
             --target "$GITHUB_SHA" \
-            --title "Avaota A1 and A1 KVM · Trixie GNOME · $version" \
-            --notes "Debian Trixie with GNOME and the vendor kernel for Avaota A1 and Avaota A1 KVM." \
+            --title "Avaota A1 and A1 KVM · Debian Trixie · $version" \
+            --notes "Vendor kernel images for Avaota A1 (GNOME desktop and standard CLI) and Avaota A1 KVM (standard CLI)." \
             "${images[@]}" SHA256SUMS
