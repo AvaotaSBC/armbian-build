@@ -1,0 +1,107 @@
+name: Build and release Avaota A1 images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ matrix.board }} (Trixie GNOME)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [avaota-a1, avaota-a1-kvm]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Prepare the ARM64 build host
+        run: |
+          set -euo pipefail
+          # Reclaim space for kernel objects, the GNOME rootfs and the raw image.
+          if (( $(df -BG --output=avail . | tail -1 | tr -d ' G') < 30 )); then
+            sudo docker image prune --all --force
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          fi
+          df -h .
+          # T527 U-Boot ships x86-64 script, update_uboot and dragonsecboot tools.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          sudo systemctl restart systemd-binfmt.service
+          grep -qx enabled /proc/sys/fs/binfmt_misc/qemu-x86_64
+
+      - name: Build the vendor image
+        env:
+          BOARD: ${{ matrix.board }}
+        run: |
+          ./compile.sh build BOARD="$BOARD" BRANCH=vendor BUILD_DESKTOP=yes \
+            DESKTOP_APPGROUPS_SELECTED= DESKTOP_ENVIRONMENT=gnome \
+            DESKTOP_ENVIRONMENT_CONFIG_NAME=config_base KERNEL_CONFIGURE=no \
+            KERNEL_GIT=shallow RELEASE=trixie PREFER_DOCKER=no \
+            COMPRESS_OUTPUTIMAGE=xz IMAGE_XZ_COMPRESSION_RATIO=9
+
+      - name: Check the compressed image
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(output/images/*.img.xz)
+          if (( ${#images[@]} != 1 )); then
+            echo "::error::Expected one .img.xz, found ${#images[@]}"
+            exit 1
+          fi
+          if (( $(stat -c %s "${images[0]}") >= 2147483648 )); then
+            echo "::error::The image exceeds the GitHub Release asset limit of less than 2 GiB"
+            exit 1
+          fi
+          xz --test "${images[0]}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ matrix.board }}
+          path: output/images/*.img.xz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  release:
+    name: Publish both images
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-avaota-a1*
+          path: images
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        working-directory: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(*.img.xz)
+          if (( ${#images[@]} != 2 )); then
+            echo "::error::Expected both Avaota A1 images, found ${#images[@]}"
+            exit 1
+          fi
+          sha256sum "${images[@]}" > SHA256SUMS
+          version="$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          gh release create "avaota-a1-trixie-$version" \
+            --target "$GITHUB_SHA" \
+            --title "Avaota A1 and A1 KVM · Trixie GNOME · $version" \
+            --notes "Debian Trixie with GNOME and the vendor kernel for Avaota A1 and Avaota A1 KVM." \
+            "${images[@]}" SHA256SUMS
